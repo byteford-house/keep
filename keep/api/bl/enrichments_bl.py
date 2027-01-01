@@ -436,6 +436,19 @@ class EnrichmentsBl:
             )
 
             if not topology_service:
+                # The stored topology may simply be older than the alert (a Nomad
+                # allocation id after a restart): pull once and look again.
+                from keep.api.tasks.process_topology_task import pull_topology_on_miss
+
+                if pull_topology_on_miss(
+                    self.tenant_id,
+                    {"rule_id": rule.id, "matcher_value": matcher_value},
+                ):
+                    topology_service = get_topology_data_by_dynamic_matcher(
+                        self.tenant_id, matcher_value
+                    )
+
+            if not topology_service:
                 self._add_enrichment_log(
                     "No topology service found to match on",
                     "debug",

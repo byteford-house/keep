@@ -19,7 +19,9 @@ description); `application=<name>` (label or tag) groups services into a Keep ap
 `namespace` is also filled for services the Nomad bridge registered: the task group is parsed
 out of the instance id (_nomad-task-<alloc>-group-<group>-<service>-<port label>) when the
 instance has label external-source=nomad. A `nomad_group=<group>` tag overrides the parse; a
-`namespace` label overrides both.
+`namespace` label overrides both. Each such instance also adds a `nomad_alloc=<alloc id>` tag to
+the service, so a mapping rule with the matcher `alloc_id` (a tag attribute, see
+get_topology_data_by_dynamic_matcher) enriches an alert that only carries its allocation id.
 """
 
 import dataclasses
@@ -65,8 +67,13 @@ PASSTHROUGH_LABELS = (
 
 # Instances registered by the Nomad bridge carry label external-source=nomad and an id of
 # _nomad-task-<alloc uuid>-group-<group>-<service>-<port label>.
-NOMAD_ID_RE = re.compile(r"^_nomad-task-[0-9a-f-]{36}-group-(.+)$")
+NOMAD_ID_RE = re.compile(r"^_nomad-task-([0-9a-f-]{36})-group-(.+)$")
 NOMAD_GROUP_TAG_PREFIX = "nomad_group="
+# One tag per Nomad allocation of the service, `nomad_alloc=<alloc id>`. A mapping rule
+# with the matcher `alloc_id` resolves through it (get_topology_data_by_dynamic_matcher
+# looks up non-column matchers as `<key>=<value>` tags), so a log-based alert that only
+# knows its alloc id lands on the right service without any naming convention.
+NOMAD_ALLOC_TAG_PREFIX = "nomad_alloc="
 
 CORRELATE_INCIDENT = "correlate_incident"
 DEFAULT_LOOKBACK_MINUTES = 15
@@ -278,11 +285,17 @@ class YpProvider(BaseTopologyProvider):
         match = NOMAD_ID_RE.match(service_id or "")
         if not match:
             return None
-        rest = match.group(1)
+        rest = match.group(2)
         cut = rest.rfind(f"-{service_name}-")
         if cut <= 0:
             return None
         return rest[:cut]
+
+    @staticmethod
+    def _nomad_alloc_from_id(service_id: Optional[str]) -> Optional[str]:
+        """Allocation id out of a bridge-assigned id, or None when the id does not parse."""
+        match = NOMAD_ID_RE.match(service_id or "")
+        return match.group(1) if match else None
 
     def pull_topology(self) -> tuple[list[TopologyServiceInDto], dict]:
         instances = self._get("/v1/services", self._services_params()).get("instances", [])
@@ -307,6 +320,7 @@ class YpProvider(BaseTopologyProvider):
             addresses: list[str] = []
             app_names: set[str] = set()
             nomad_groups: set[str] = set()
+            nomad_allocs: set[str] = set()
             unparsable_ids: list[str] = []
 
             for inst in insts:
@@ -338,6 +352,12 @@ class YpProvider(BaseTopologyProvider):
                         nomad_groups.add(group)
                     else:
                         unparsable_ids.append(str(svc.get("id")))
+                # The allocation id needs only the id prefix, so it is known even when the
+                # group is not (a nomad_group= tag, an unparsable tail).
+                if (svc.get("labels") or {}).get("external-source") == "nomad":
+                    alloc = self._nomad_alloc_from_id(svc.get("id"))
+                    if alloc:
+                        nomad_allocs.add(alloc)
                 # Later instances do not overwrite: the first instance's labels win, so the
                 # result is stable whatever the order yp answers in (it sorts by node).
                 for k, v in (svc.get("labels") or {}).items():
@@ -395,7 +415,9 @@ class YpProvider(BaseTopologyProvider):
                 namespace=namespace,
                 repository=labels.get("repository"),
                 ip_address=", ".join(addresses) or None,
-                tags=sorted(tags) or None,
+                tags=sorted(tags)
+                + [f"{NOMAD_ALLOC_TAG_PREFIX}{a}" for a in sorted(nomad_allocs)]
+                or None,
             )
             pending_deps[name] = deps
             for app in app_names:

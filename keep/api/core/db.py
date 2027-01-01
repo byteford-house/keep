@@ -5162,16 +5162,33 @@ def update_incident_severity(
 def get_topology_data_by_dynamic_matcher(
     tenant_id: str, matchers_value: dict[str, str]
 ) -> TopologyService | None:
+    """Find the topology service whose fields equal the matcher values.
+
+    A matcher that is not a TopologyService column is looked up in the service's
+    `tags` as `<matcher>=<value>` (a "tag attribute"). Providers use this for keys
+    that have many values per service and no column of their own, e.g. the yp
+    provider writes one `nomad_alloc=<alloc id>` tag per Nomad allocation so an
+    alert carrying `alloc_id` resolves to its service. The tag filter runs in Python
+    because JSON containment is not portable across the supported databases.
+    """
+    column_matchers = {
+        k: v for k, v in matchers_value.items() if k in TopologyService.__fields__
+    }
+    tag_matchers = {
+        f"{k}={v}" for k, v in matchers_value.items() if k not in column_matchers
+    }
     with Session(engine) as session:
         query = select(TopologyService).where(TopologyService.tenant_id == tenant_id)
-        for matcher in matchers_value:
-            query = query.where(
-                getattr(TopologyService, matcher) == matchers_value[matcher]
-            )
+        for matcher, value in column_matchers.items():
+            query = query.where(getattr(TopologyService, matcher) == value)
         # Add joinedload for applications to avoid detached instance error
         query = query.options(joinedload(TopologyService.applications))
-        service = session.exec(query).first()
-        return service
+        if not tag_matchers:
+            return session.exec(query).first()
+        for service in session.exec(query).unique().all():
+            if tag_matchers.issubset(set(service.tags or [])):
+                return service
+        return None
 
 
 def get_tags(tenant_id):

@@ -224,8 +224,32 @@ def test_nomad_group_tag_overrides_parse_and_is_stripped(provider):
         _bridge_inst("keep-api", "keep-keep-api-api", tags=["metrics", "nomad_group=x"]),
     )
     assert by_name["keep-api"].namespace == "x"
-    assert by_name["keep-api"].tags == ["metrics"]
+    assert by_name["keep-api"].tags == ["metrics", f"nomad_alloc={UUID}"]
     logger.warning.assert_not_called()
+
+
+def test_bridge_instances_add_one_nomad_alloc_tag_each(provider):
+    """Every bridge instance contributes `nomad_alloc=<alloc id>`; a hand-registered
+    instance contributes none; the alloc is known even when the group tail does not
+    parse (the alloc id is the fixed-width prefix)."""
+    other = "fedcba98-7654-3210-fedc-ba9876543210"
+    inst_a = _bridge_inst("postgres", "postgres-postgres-db", tags=["metrics"], node="n1")
+    inst_b = _bridge_inst("postgres", "postgres-postgres-db", node="n2")
+    inst_b["service"]["id"] = f"_nomad-task-{other}-group-postgres-postgres-db"
+    inst_c = _bridge_inst("postgres", "", bridge=False, sid="postgres-hand", node="n3")
+    inst_d = _bridge_inst("postgres", "garbage", node="n4")
+    by_name, _ = _pull(provider, inst_a, inst_b, inst_c, inst_d)
+    assert by_name["postgres"].tags == [
+        "metrics",
+        f"nomad_alloc={UUID}",  # inst_a and inst_d share the fixture alloc id
+        f"nomad_alloc={other}",
+    ]
+    assert by_name["postgres"].namespace == "postgres"
+
+
+def test_non_bridge_service_has_no_nomad_alloc_tag(provider):
+    by_name, _ = _pull(provider, _bridge_inst("hand", "", bridge=False, sid="hand", tags=["a"]))
+    assert by_name["hand"].tags == ["a"]
 
 
 def test_nomad_group_tag_works_without_bridge_label(provider):

@@ -802,6 +802,70 @@ def test_topology_mapping_rule_enrichment(mock_session, mock_alert_dto):
             )
 
 
+def _topology_rule_for(matcher):
+    return MappingRule(
+        id=4,
+        tenant_id=SINGLE_TENANT_UUID,
+        priority=1,
+        matchers=[[matcher]],
+        name="alloc_rule",
+        disabled=False,
+        type="topology",
+    )
+
+
+def test_topology_mapping_rule_pulls_on_miss_and_retries(mock_session, mock_alert_dto):
+    """The stored topology is older than the alert (new Nomad alloc): the first lookup
+    misses, the engine pulls once, the second lookup hits and the alert is enriched."""
+    service = TopologyService(
+        id=1, tenant_id="keep", service="keep-api", display_name="Keep API",
+        namespace="keep", tags=["nomad_alloc=abc"],
+    )
+    mock_session.query.return_value.filter.return_value.all.return_value = [
+        _topology_rule_for("alloc_id")
+    ]
+    enrichment_bl = EnrichmentsBl(tenant_id="test_tenant", db=mock_session)
+    mock_alert_dto.alloc_id = "abc"
+
+    with patch(
+        "keep.api.bl.enrichments_bl.get_topology_data_by_dynamic_matcher",
+        side_effect=[None, service],
+    ) as lookup, patch(
+        "keep.api.tasks.process_topology_task.pull_topology_on_miss", return_value=True
+    ) as pull, patch("keep.api.bl.enrichments_bl.enrich_alert_db") as enrich:
+        result = enrichment_bl.run_mapping_rules(mock_alert_dto)
+
+    pull.assert_called_once()
+    assert pull.call_args.args[0] == "test_tenant"
+    assert pull.call_args.args[1]["matcher_value"] == {"alloc_id": "abc"}
+    assert lookup.call_count == 2
+    assert lookup.call_args.args == ("test_tenant", {"alloc_id": "abc"})
+    assert result.service == "keep-api" and result.namespace == "keep"
+    enrich.assert_called_once()
+
+
+def test_topology_mapping_rule_does_not_retry_when_no_pull_ran(
+    mock_session, mock_alert_dto
+):
+    mock_session.query.return_value.filter.return_value.all.return_value = [
+        _topology_rule_for("alloc_id")
+    ]
+    enrichment_bl = EnrichmentsBl(tenant_id="test_tenant", db=mock_session)
+    mock_alert_dto.alloc_id = "abc"
+
+    with patch(
+        "keep.api.bl.enrichments_bl.get_topology_data_by_dynamic_matcher",
+        return_value=None,
+    ) as lookup, patch(
+        "keep.api.tasks.process_topology_task.pull_topology_on_miss", return_value=False
+    ), patch("keep.api.bl.enrichments_bl.enrich_alert_db") as enrich:
+        result = enrichment_bl.run_mapping_rules(mock_alert_dto)
+
+    assert lookup.call_count == 1
+    enrich.assert_not_called()
+    assert getattr(result, "service", None) != "keep-api"
+
+
 def test_run_mapping_rules_with_complex_matchers(mock_session, mock_alert_dto):
     # Setup a mapping rule with complex matchers
     rule = MappingRule(

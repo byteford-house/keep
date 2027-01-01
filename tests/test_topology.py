@@ -13,7 +13,12 @@ from keep.api.models.db.topology import (
     TopologyServiceDtoIn,
     TopologyServiceInDto,
 )
-from keep.api.tasks.process_topology_task import process_topology
+from keep.api.tasks import process_topology_task
+from keep.api.tasks.process_topology_task import (
+    process_topology,
+    pull_topology_on_miss,
+)
+from keep.api.core.db import get_topology_data_by_dynamic_matcher
 from keep.topologies.topologies_service import (
     TopologiesService,
     ApplicationNotFoundException,
@@ -447,8 +452,6 @@ def test_pull_links_applications_including_services_without_dependencies(
     ), patch(
         "keep.api.tasks.process_topology_task.get_session_sync",
         return_value=db_session,
-    ), patch(
-        "keep.api.routes.topology.get_session_sync", return_value=db_session
     ):
         for _ in range(2):  # the second pull re-links against rebuilt services
             response = client.post(
@@ -601,3 +604,103 @@ def test_get_application_based_incident_skips_deleted_incident(db_session):
         processor._get_application_based_incident(SINGLE_TENANT_UUID, application)
         is None
     )
+
+
+# --- tag attributes: matchers that are not a TopologyService column ---------------------
+
+
+def _service(db_session, name, tags=None, namespace=None):
+    svc = TopologyService(
+        tenant_id=SINGLE_TENANT_UUID,
+        source_provider_id="yp-test",
+        service=name,
+        display_name=name,
+        tags=tags,
+        namespace=namespace,
+    )
+    db_session.add(svc)
+    db_session.commit()
+    return svc
+
+
+def test_dynamic_matcher_resolves_a_tag_attribute(db_session):
+    """A matcher that is not a column (alloc_id) is looked up as the tag
+    `<matcher>=<value>`; columns keep matching as before and can be combined."""
+    _service(db_session, "keep-api", tags=["metrics", "nomad_alloc=aaa", "nomad_alloc=bbb"],
+             namespace="keep")
+    _service(db_session, "postgres", tags=["nomad_alloc=ccc"], namespace="postgres")
+    _service(db_session, "nfs", tags=None)
+
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"alloc_id": "bbb"}
+    ).service == "keep-api"
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"alloc_id": "ccc"}
+    ).service == "postgres"
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"namespace": "keep"}
+    ).service == "keep-api"
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"namespace": "postgres", "alloc_id": "ccc"}
+    ).service == "postgres"
+    # column and tag must both hold
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"namespace": "keep", "alloc_id": "ccc"}
+    ) is None
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"alloc_id": "zzz"}
+    ) is None
+    # a service with no tags at all does not blow up the tag filter
+    assert get_topology_data_by_dynamic_matcher(
+        SINGLE_TENANT_UUID, {"alloc_id": "nfs"}
+    ) is None
+
+
+# --- pull on miss ----------------------------------------------------------------------
+
+
+@pytest.fixture
+def pull_on_miss_reset():
+    process_topology_task._last_pull_on_miss.clear()
+    yield
+    process_topology_task._last_pull_on_miss.clear()
+
+
+def test_pull_on_miss_pulls_once_per_interval(pull_on_miss_reset):
+    with patch(
+        "keep.api.tasks.process_topology_task.pull_topology_from_providers",
+        return_value=[],
+    ) as pull, patch.object(
+        process_topology_task, "PULL_ON_MISS_INTERVAL_SECONDS", 60
+    ):
+        assert pull_topology_on_miss("t1", {"alloc_id": "x"}) is True
+        # a second miss right after does not hammer the providers
+        assert pull_topology_on_miss("t1", {"alloc_id": "y"}) is False
+        # other tenants have their own clock
+        assert pull_topology_on_miss("t2") is True
+        assert pull.call_count == 2
+
+
+def test_pull_on_miss_reports_when_nothing_could_be_pulled(pull_on_miss_reset):
+    with patch.object(process_topology_task, "PULL_ON_MISS_INTERVAL_SECONDS", 60):
+        with patch(
+            "keep.api.tasks.process_topology_task.pull_topology_from_providers",
+            side_effect=RuntimeError("yp down"),
+        ):
+            assert pull_topology_on_miss("t1") is False
+    with patch.object(process_topology_task, "PULL_ON_MISS_INTERVAL_SECONDS", 0):
+        with patch(
+            "keep.api.tasks.process_topology_task.pull_topology_from_providers"
+        ) as pull:
+            assert pull_topology_on_miss("t3") is False
+            pull.assert_not_called()
+
+
+def test_pull_on_miss_with_partial_provider_failure_still_counts_as_pulled(
+    pull_on_miss_reset,
+):
+    with patch.object(process_topology_task, "PULL_ON_MISS_INTERVAL_SECONDS", 60), patch(
+        "keep.api.tasks.process_topology_task.pull_topology_from_providers",
+        return_value=["yp (yp-test): boom"],
+    ):
+        assert pull_topology_on_miss("t1") is True
