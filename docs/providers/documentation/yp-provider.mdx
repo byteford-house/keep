@@ -49,14 +49,28 @@ Reading a yp catalog needs no credentials.
 |---|---|
 | `service`, `display_name` | the service `name` (`display_name` label overrides the display name) |
 | `dependencies` | tags `depends_on=<service>[:<protocol>]`, or label `depends_on: "a:tcp,b"` |
-| `tags` | the service's tags, minus the `depends_on=` and `application=` ones |
+| `tags` | the service's tags, minus the `depends_on=`, `application=` and `nomad_group=` ones |
 | `ip_address` | the instances' addresses, comma separated |
 | `description` | label `description`, else `N instances on <nodes>; health: ...` |
 | `environment`, `team`, `email`, `slack`, `category`, `namespace`, `repository` | labels of the same name |
+| `namespace` (when there is no `namespace` label) | the Nomad task group: tag `nomad_group=<group>`, else parsed from the instance id of services the Nomad bridge registered (label `external-source=nomad`, id `_nomad-task-<alloc>-group-<group>-<service>-<port label>`) |
 | application | tag or label `application=<name>` |
 
 Several instances of one service (the same `name` on several hosts) become one Keep service.
 A dependency on a service that is not in the catalog is dropped and logged.
+
+### Nomad task group as namespace
+
+For instances registered by the Nomad bridge the provider sets `namespace` to the Nomad task
+group, so a topology mapping rule can match a Nomad alert (for example on `task_group`) to the
+service. Precedence: the `namespace` label, then the `nomad_group=` tag, then the id. The id is
+cut at the last `-<service name>-`; what precedes it is the group. No Nomad API call is made.
+
+If an id with the `external-source=nomad` label does not parse, or the instances of one service
+yield different groups, a warning is logged and `namespace` stays unset.
+
+Task group names must be unique cluster-wide: Keep matches alerts on them, so two jobs with a
+group of the same name would share one namespace.
 
 ## Limitations
 
