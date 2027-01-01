@@ -62,8 +62,11 @@ A dependency on a service that is not in the catalog is dropped and logged.
 ### Nomad task group as namespace
 
 For instances registered by the Nomad bridge the provider sets `namespace` to the Nomad task
-group, so a topology mapping rule can match a Nomad alert (for example on `task_group`) to the
-service. Precedence: the `namespace` label, then the `nomad_group=` tag, then the id. The id is
+group. A topology mapping rule matches an alert attribute against the topology service column of
+the same name, so the rule matches the alert attribute `namespace` against the service
+`namespace`. The alert therefore has to carry the task group under the name `namespace` (set or
+relabelled on the alert side; this provider does not do that). Precedence: the `namespace` label,
+then the `nomad_group=` tag, then the id. The id is
 cut at the last `-<service name>-`; what precedes it is the group. No Nomad API call is made.
 
 If an id with the `external-source=nomad` label does not parse, or the instances of one service
