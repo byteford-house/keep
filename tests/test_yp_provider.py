@@ -118,6 +118,33 @@ def test_pull_topology_maps_services_and_tags(mock_get, provider):
 
 
 @patch("keep.providers.yp_provider.yp_provider.requests.get")
+def test_ignore_tag_prefixes_are_left_off_the_service(mock_get):
+    cm = MagicMock(spec=ContextManager)
+    p = YpProvider(cm, "x", ProviderConfig(authentication={
+        "servers": "http://yp:8500", "ignore_tag_prefixes": "traefik., prometheus."}))
+    mock_get.return_value = _response(200, {"instances": [{
+        "node": "n", "dc": "home", "address": "10.0.0.1",
+        "service": {"name": "keep-api", "id": "keep-api", "port": 8080, "health": "passing",
+                    "tags": ["traefik.enable=true", "traefik.http.routers.k.rule=Host(`k`)",
+                             "prometheus.enable=true", "metrics", "depends_on=postgres:tcp",
+                             "application=keep"]},
+    }, {
+        "node": "n", "dc": "home", "address": "10.0.0.2",
+        "service": {"name": "postgres", "id": "postgres", "port": 5432, "health": "passing"},
+    }]})
+    topology, applications = p.pull_topology()
+    by_name = {s.service: s for s in topology}
+    assert by_name["keep-api"].tags == ["metrics"]
+    # the convention tags are still interpreted, only the copy is suppressed
+    assert by_name["keep-api"].dependencies == {"postgres": "tcp"}
+    assert applications == {"keep": {"services": ["keep-api"]}}
+
+
+def test_ignore_tag_prefixes_default_keeps_every_tag(provider):
+    assert provider._ignore_tag_prefixes == ()
+
+
+@patch("keep.providers.yp_provider.yp_provider.requests.get")
 def test_falls_back_to_next_server_on_503(mock_get, provider):
     mock_get.side_effect = [_response(503), _response(200, CATALOG)]
     topology, _ = provider.pull_topology()
@@ -628,6 +655,7 @@ def test_notify_validates_its_arguments(world):
 def test_open_incidents_query(db_session, provider):
     """The real query: open, not a candidate, in the window, same tenant, optional key."""
     now = datetime.utcnow()
+    running_number = iter(range(1, 100))
 
     def add(
         status="firing",
@@ -639,6 +667,10 @@ def test_open_incidents_query(db_session, provider):
         inc = Incident(
             id=uuid4(),
             tenant_id=tenant,
+            # Explicit: the before_insert hook computes max+1 per row, and all rows
+            # here go out in one flush, so they would all get the same number and
+            # trip the (tenant_id, running_number) unique index.
+            running_number=next(running_number),
             user_generated_name="t",
             status=status,
             creation_time=now - age,

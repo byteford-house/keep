@@ -10,7 +10,9 @@ dependencies. Edges are therefore declared on the yp service files themselves, a
     tags: [metrics, "depends_on=postgres:tcp", "depends_on=authentik:https"]
     labels: {environment: prod, team: infra, application: keep}
 
-`depends_on=<service>[:<protocol>]` makes an edge to another yp service. Labels fill the
+`depends_on=<service>[:<protocol>]` makes an edge to another yp service. Other tags are
+copied onto the Keep service, except those starting with one of `ignore_tag_prefixes`
+(router configuration such as `traefik.*`, for instance). Labels fill the
 optional Keep fields (environment, team, email, slack, category, namespace, repository,
 description); `application=<name>` (label or tag) groups services into a Keep application.
 
@@ -119,6 +121,14 @@ class YpProviderAuthConfig:
             "hint": "depends_on=",
         },
     )
+    ignore_tag_prefixes: str = dataclasses.field(
+        default="",
+        metadata={
+            "required": False,
+            "description": "Comma separated tag prefixes to leave off the Keep service, such as traefik. for router configuration tags that carry no topology information.",
+            "hint": "traefik.,prometheus.",
+        },
+    )
     default_environment: str = dataclasses.field(
         default="unknown",
         metadata={
@@ -182,6 +192,11 @@ class YpProvider(BaseTopologyProvider):
                 raise ValueError(f"yp server URL must start with http:// or https://: {s}")
         if self.authentication_config.health not in ("passing", "warning", "critical", "any"):
             raise ValueError("health must be passing, warning, critical or any")
+        self._ignore_tag_prefixes = tuple(
+            p.strip()
+            for p in self.authentication_config.ignore_tag_prefixes.split(",")
+            if p.strip()
+        )
 
     # --- HTTP -------------------------------------------------------------------------
 
@@ -308,6 +323,10 @@ class YpProvider(BaseTopologyProvider):
                         continue
                     if tag.startswith(NOMAD_GROUP_TAG_PREFIX):
                         tag_group = self._parse_nomad_group(tag)
+                        continue
+                    if self._ignore_tag_prefixes and tag.startswith(
+                        self._ignore_tag_prefixes
+                    ):
                         continue
                     tags.add(tag)
                 # Task group of this instance: the nomad_group= tag wins, else the bridge id.
