@@ -23,7 +23,10 @@ from keep.topologies.topologies_service import (
 from keep.api.models.db.alert import Incident
 from keep.api.models.db.incident import IncidentStatus
 from keep.topologies.topology_processor import TopologyProcessor
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from keep.providers.base.base_provider import BaseTopologyProvider
 from tests.fixtures.client import setup_api_key, client, test_app  # noqa: F401
 
 
@@ -396,6 +399,84 @@ def test_process_topology_reimport_with_application_links(db_session):
     assert db_session.exec(select(TopologyServiceApplication)).all() == []
     apps = TopologiesService.get_applications_by_tenant_id(tenant_id, db_session)
     assert [a.name for a in apps] == ["platform"]
+
+
+@pytest.mark.parametrize("test_app", ["NO_AUTH"], indirect=True)
+def test_pull_links_applications_including_services_without_dependencies(
+    db_session, client, test_app
+):
+    """POST /topology/pull re-links applications after the re-import. A member with no
+    dependencies of its own (a database, a file server) must be found too, and one
+    application that cannot be linked must not abort the others or fail the request."""
+    setup_api_key(
+        db_session, VALID_API_KEY, tenant_id=SINGLE_TENANT_UUID, role="webhook"
+    )
+    provider = SimpleNamespace(id="yp-test", type="yp")
+
+    topology_provider = MagicMock(spec=BaseTopologyProvider)
+    topology_provider.pull_topology.return_value = (
+        [
+            TopologyServiceInDto(
+                source_provider_id=provider.id,
+                service="postgres",
+                display_name="postgres",
+                dependencies={"nfs": "nfs"},
+            ),
+            TopologyServiceInDto(
+                source_provider_id=provider.id, service="nfs", display_name="nfs"
+            ),
+            TopologyServiceInDto(
+                source_provider_id=provider.id,
+                service="postgres-exporter",
+                display_name="postgres-exporter",
+            ),
+        ],
+        {
+            "platform": {"services": ["postgres", "postgres-exporter"]},
+            "storage": {"services": ["nfs"]},
+            "broken": {"services": ["not-in-the-catalog"]},
+        },
+    )
+
+    with patch(
+        "keep.api.routes.topology.ProvidersFactory.get_installed_providers",
+        return_value=[provider],
+    ), patch(
+        "keep.api.routes.topology.ProvidersFactory.get_installed_provider",
+        return_value=topology_provider,
+    ), patch(
+        "keep.api.tasks.process_topology_task.get_session_sync",
+        return_value=db_session,
+    ), patch(
+        "keep.api.routes.topology.get_session_sync", return_value=db_session
+    ):
+        for _ in range(2):  # the second pull re-links against rebuilt services
+            response = client.post(
+                "/topology/pull", headers={"x-api-key": VALID_API_KEY}
+            )
+            assert response.status_code == 200, response.text
+
+    apps = {
+        a.name: sorted(s.service for s in a.services)
+        for a in TopologiesService.get_applications_by_tenant_id(
+            SINGLE_TENANT_UUID, db_session
+        )
+    }
+    assert apps == {
+        "platform": ["postgres", "postgres-exporter"],
+        "storage": ["nfs"],
+    }
+    services = {
+        s.id: s.service
+        for s in db_session.exec(
+            select(TopologyService).where(
+                TopologyService.tenant_id == SINGLE_TENANT_UUID
+            )
+        ).all()
+    }
+    links = db_session.exec(select(TopologyServiceApplication)).all()
+    assert len(links) == 3
+    assert all(link.service_id in services for link in links)
 
 
 def test_import_to_db(db_session):
