@@ -76,7 +76,7 @@ class YpProviderAuthConfig:
         default="depends_on=",
         metadata={
             "required": False,
-            "description": "Tag prefix that declares a dependency: <prefix><service>[:<protocol>].",
+            "description": "Tag prefix that declares a dependency: PREFIX followed by the service name and an optional :protocol, such as depends_on=postgres:tcp.",
             "hint": "depends_on=",
         },
     )
