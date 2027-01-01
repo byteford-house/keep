@@ -8,9 +8,12 @@ from keep.api.models.db.topology import (
     TopologyApplication,
     TopologyApplicationDtoIn,
     TopologyService,
+    TopologyServiceApplication,
     TopologyServiceDependency,
     TopologyServiceDtoIn,
+    TopologyServiceInDto,
 )
+from keep.api.tasks.process_topology_task import process_topology
 from keep.topologies.topologies_service import (
     TopologiesService,
     ApplicationNotFoundException,
@@ -20,6 +23,7 @@ from keep.topologies.topologies_service import (
 from keep.api.models.db.alert import Incident
 from keep.api.models.db.incident import IncidentStatus
 from keep.topologies.topology_processor import TopologyProcessor
+from unittest.mock import patch
 from tests.fixtures.client import setup_api_key, client, test_app  # noqa: F401
 
 
@@ -327,6 +331,71 @@ def test_clean_before_import(db_session):
     assert not db_session.exec(select(TopologyService).where(TopologyService.tenant_id == tenant_id)).all()
     assert not db_session.exec(select(TopologyApplication).where(TopologyApplication.tenant_id == tenant_id)).all()
     assert not db_session.exec(select(TopologyServiceDependency)).all()
+
+
+def test_process_topology_reimport_with_application_links(db_session):
+    """A second pull from the same provider must succeed when the previous pull's
+    services were put into an application: the service<->application link rows
+    reference the services and must be removed before the services are (the FK has
+    no ON DELETE CASCADE), otherwise every pull after the first fails with a
+    ForeignKeyViolation and the topology is never refreshed."""
+    tenant_id = SINGLE_TENANT_UUID
+    provider_id = "yp-test"
+
+    def pulled(*names_and_deps):
+        return [
+            TopologyServiceInDto(
+                source_provider_id=provider_id,
+                service=name,
+                display_name=name,
+                dependencies=deps,
+            )
+            for name, deps in names_and_deps
+        ]
+
+    with patch(
+        "keep.api.tasks.process_topology_task.get_session_sync",
+        return_value=db_session,
+    ):
+        # first pull: postgres with no storage edge yet
+        process_topology(
+            tenant_id, pulled(("postgres", {}), ("nfs", {})), provider_id, "yp"
+        )
+        postgres = db_session.exec(
+            select(TopologyService).where(TopologyService.service == "postgres")
+        ).one()
+        # the pull route then puts the services into an application
+        TopologiesService.create_application_by_tenant_id(
+            tenant_id,
+            TopologyApplicationDtoIn(
+                name="platform", services=[TopologyServiceDtoIn(id=postgres.id)]
+            ),
+            db_session,
+        )
+        assert db_session.exec(select(TopologyServiceApplication)).all()
+
+        # second pull: the tag depends_on=nfs:nfs was added in the catalog
+        process_topology(
+            tenant_id, pulled(("postgres", {"nfs": "nfs"}), ("nfs", {})), provider_id, "yp"
+        )
+
+    services = {
+        s.service: s
+        for s in db_session.exec(
+            select(TopologyService).where(TopologyService.tenant_id == tenant_id)
+        ).all()
+    }
+    assert set(services) == {"postgres", "nfs"}
+    assert services["postgres"].id != postgres.id  # rebuilt, not the stale row
+    deps = db_session.exec(select(TopologyServiceDependency)).all()
+    assert [(d.service_id, d.depends_on_service_id, d.protocol) for d in deps] == [
+        (services["postgres"].id, services["nfs"].id, "nfs")
+    ]
+    # no link left pointing at a deleted service; the application itself survives
+    links = db_session.exec(select(TopologyServiceApplication)).all()
+    assert all(link.service_id in {s.id for s in services.values()} for link in links)
+    apps = TopologiesService.get_applications_by_tenant_id(tenant_id, db_session)
+    assert [a.name for a in apps] == ["platform"]
 
 
 def test_import_to_db(db_session):

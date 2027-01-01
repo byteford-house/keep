@@ -172,6 +172,7 @@ def pull_topology_data(
         extra={"tenant_id": tenant_id, "provider_ids": provider_ids},
     )
 
+    failed: list[str] = []
     try:
         providers = ProvidersFactory.get_installed_providers(
             tenant_id=tenant_id, include_details=False
@@ -276,12 +277,23 @@ def pull_topology_data(
                     f"Error pulling topology from provider {provider.type} ({provider.id})",
                     extra={**extra, "error": str(e)},
                 )
+                failed.append(f"{provider.type} ({provider.id}): {e}")
+
+        # A pull that could not be stored must not look like a success: the UI would
+        # otherwise show the stale topology with no hint that it is stale.
+        if failed:
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to pull topology data from: " + "; ".join(failed),
+            )
 
         # Return the updated topology data
         return TopologiesService.get_all_topology_data(
             tenant_id, session, provider_ids=provider_ids
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception(
             "Error during on-demand topology pull",
