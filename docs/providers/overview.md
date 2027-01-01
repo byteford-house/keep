@@ -126,6 +126,7 @@ By leveraging Keep Providers, users are able to deeply integrate Keep with the t
 - [Webhook](/providers/documentation/webhook-provider)
 - [Websocket](/providers/documentation/websocket-provider)
 - [YouTrack](/providers/documentation/youtrack-provider)
+- [yp](/providers/documentation/yp-provider)
 - [Zabbix](/providers/documentation/zabbix-provider)
 - [Zenduty](/providers/documentation/zenduty-provider)
 - [Zoom](/providers/documentation/zoom-provider)

@@ -172,6 +172,7 @@ def pull_topology_data(
         extra={"tenant_id": tenant_id, "provider_ids": provider_ids},
     )
 
+    failed: list[str] = []
     try:
         providers = ProvidersFactory.get_installed_providers(
             tenant_id=tenant_id, include_details=False
@@ -210,8 +211,13 @@ def pull_topology_data(
                     )
                     new_session = get_session_sync()
                     # now we want to create the applications
+                    # include_empty_deps: a service with no dependencies of its own
+                    # (a database, a file server) is still a member of its application.
                     topology_data = TopologiesService.get_all_topology_data(
-                        tenant_id, new_session, provider_ids=[provider.id]
+                        tenant_id,
+                        new_session,
+                        provider_ids=[provider.id],
+                        include_empty_deps=True,
                     )
                     for app in applications_to_create:
                         _app = TopologyApplicationDtoIn(
@@ -231,7 +237,7 @@ def pull_topology_data(
                                     None,
                                 )
                                 if not service_id:
-                                    raise ServiceNotFoundException(service.service)
+                                    raise ServiceNotFoundException(service)
                                 _app.services.append(
                                     TopologyServiceDtoIn(id=service_id)
                                 )
@@ -254,9 +260,14 @@ def pull_topology_data(
                                 TopologiesService.create_application_by_tenant_id(
                                     tenant_id, _app, session
                                 )
-                        except InvalidApplicationDataException as e:
+                        except (
+                            InvalidApplicationDataException,
+                            ServiceNotFoundException,
+                        ) as e:
+                            # One bad application must not stop the others from being
+                            # (re)linked; the topology itself is already stored.
                             logger.error(
-                                f"Error creating application {app.name}: {str(e)}",
+                                f"Error creating application {app}: {str(e)}",
                                 extra=extra,
                             )
 
@@ -276,12 +287,23 @@ def pull_topology_data(
                     f"Error pulling topology from provider {provider.type} ({provider.id})",
                     extra={**extra, "error": str(e)},
                 )
+                failed.append(f"{provider.type} ({provider.id}): {e}")
+
+        # A pull that could not be stored must not look like a success: the UI would
+        # otherwise show the stale topology with no hint that it is stale.
+        if failed:
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to pull topology data from: " + "; ".join(failed),
+            )
 
         # Return the updated topology data
         return TopologiesService.get_all_topology_data(
             tenant_id, session, provider_ids=provider_ids
         )
 
+    except HTTPException:
+        raise
     except Exception as e:
         logger.exception(
             "Error during on-demand topology pull",

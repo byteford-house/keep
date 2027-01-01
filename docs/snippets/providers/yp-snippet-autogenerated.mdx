@@ -1,0 +1,29 @@
+{/* This snippet is automatically generated using scripts/docs_render_provider_snippets.py 
+Do not edit it manually, as it will be overwritten */}
+
+## Authentication
+This provider requires authentication.
+- **servers**: yp server URL(s), comma separated. Any one server is enough; they are tried in order. (required: True, sensitive: False)
+- **dc**: Datacenter to read. Empty = the server's own; 'any' = every datacenter (services with the same name in two datacenters are merged into one node). (required: False, sensitive: False)
+- **health**: Worst health to include: passing, warning, critical or any. 'any' keeps failing and drained services on the map, which is what you want for topology. (required: False, sensitive: False)
+- **depends_on_prefix**: Tag prefix that declares a dependency: PREFIX followed by the service name and an optional :protocol, such as depends_on=postgres:tcp. (required: False, sensitive: False)
+- **ignore_tag_prefixes**: Comma separated tag prefixes to leave off the Keep service, such as traefik. for router configuration tags that carry no topology information. (required: False, sensitive: False)
+- **default_environment**: Environment given to services whose yp labels do not set one. (required: False, sensitive: False)
+- **ca_certificate**: PEM of the CA that signs the yp servers' certificates, for https servers with a private CA. (required: False, sensitive: True)
+
+Certain scopes may be required to perform specific actions or queries via the provider. Below is a summary of relevant scopes and their use cases:
+- **read**: A yp server answers /v1/services (mandatory) 
+
+
+
+## In workflows
+
+This provider can't be used as a "step" or "action" in workflows. If you want to use it, please let us know by creating an issue in the [GitHub repository](https://github.com/keephq/keep/issues).
+
+
+
+
+## Topology
+This provider pulls [topology](/overview/servicetopology) to Keep. It could be used in [correlations](/overview/correlation-topology) 
+and [mapping](/overview/enrichment/mapping#mapping-with-topology-data), and as a context 
+for [alerts](/alerts/sidebar#7-alert-topology-view) and [incidents](/overview#17-incident-topology).
