@@ -13,10 +13,16 @@ dependencies. Edges are therefore declared on the yp service files themselves, a
 `depends_on=<service>[:<protocol>]` makes an edge to another yp service. Labels fill the
 optional Keep fields (environment, team, email, slack, category, namespace, repository,
 description); `application=<name>` (label or tag) groups services into a Keep application.
+
+`namespace` is also filled for services the Nomad bridge registered: the task group is parsed
+out of the instance id (_nomad-task-<alloc>-group-<group>-<service>-<port label>) when the
+instance has label external-source=nomad. A `nomad_group=<group>` tag overrides the parse; a
+`namespace` label overrides both.
 """
 
 import dataclasses
 import os
+import re
 import tempfile
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
@@ -54,6 +60,11 @@ PASSTHROUGH_LABELS = (
     "repository",
     "description",
 )
+
+# Instances registered by the Nomad bridge carry label external-source=nomad and an id of
+# _nomad-task-<alloc uuid>-group-<group>-<service>-<port label>.
+NOMAD_ID_RE = re.compile(r"^_nomad-task-[0-9a-f-]{36}-group-(.+)$")
+NOMAD_GROUP_TAG_PREFIX = "nomad_group="
 
 CORRELATE_INCIDENT = "correlate_incident"
 DEFAULT_LOOKBACK_MINUTES = 15
@@ -236,6 +247,28 @@ class YpProvider(BaseTopologyProvider):
             return tag_or_label[len("application="):] or None
         return None
 
+    @staticmethod
+    def _parse_nomad_group(tag: str) -> Optional[str]:
+        if tag.startswith(NOMAD_GROUP_TAG_PREFIX):
+            return tag[len(NOMAD_GROUP_TAG_PREFIX):] or None
+        return None
+
+    @staticmethod
+    def _nomad_group_from_id(service_id: Optional[str], service_name: str) -> Optional[str]:
+        """Task group out of a bridge-assigned id, or None when the id does not parse.
+
+        The id ends in -<service>-<port label>, and group, service and port label may all
+        contain dashes, so cut at the last -<service>- (right-anchored).
+        """
+        match = NOMAD_ID_RE.match(service_id or "")
+        if not match:
+            return None
+        rest = match.group(1)
+        cut = rest.rfind(f"-{service_name}-")
+        if cut <= 0:
+            return None
+        return rest[:cut]
+
     def pull_topology(self) -> tuple[list[TopologyServiceInDto], dict]:
         instances = self._get("/v1/services", self._services_params()).get("instances", [])
         self.logger.info("Pulled yp catalog", extra={"instances": len(instances)})
@@ -258,9 +291,12 @@ class YpProvider(BaseTopologyProvider):
             nodes: list[str] = []
             addresses: list[str] = []
             app_names: set[str] = set()
+            nomad_groups: set[str] = set()
+            unparsable_ids: list[str] = []
 
             for inst in insts:
                 svc = inst.get("service") or {}
+                tag_group = None
                 for tag in svc.get("tags") or []:
                     dep = self._parse_dependency(tag)
                     if dep:
@@ -270,7 +306,19 @@ class YpProvider(BaseTopologyProvider):
                     if app:
                         app_names.add(app)
                         continue
+                    if tag.startswith(NOMAD_GROUP_TAG_PREFIX):
+                        tag_group = self._parse_nomad_group(tag)
+                        continue
                     tags.add(tag)
+                # Task group of this instance: the nomad_group= tag wins, else the bridge id.
+                if tag_group:
+                    nomad_groups.add(tag_group)
+                elif (svc.get("labels") or {}).get("external-source") == "nomad":
+                    group = self._nomad_group_from_id(svc.get("id"), name)
+                    if group:
+                        nomad_groups.add(group)
+                    else:
+                        unparsable_ids.append(str(svc.get("id")))
                 # Later instances do not overwrite: the first instance's labels win, so the
                 # result is stable whatever the order yp answers in (it sorts by node).
                 for k, v in (svc.get("labels") or {}).items():
@@ -293,6 +341,22 @@ class YpProvider(BaseTopologyProvider):
             if labels.get("application"):
                 app_names.add(labels["application"])
 
+            # An explicit namespace label wins over the tag and the bridge id.
+            namespace = labels.get("namespace")
+            if not namespace:
+                for bad_id in unparsable_ids:
+                    self.logger.warning(
+                        "yp instance from the nomad bridge has an id that does not parse to a task group",
+                        extra={"service": name, "id": bad_id},
+                    )
+                if len(nomad_groups) > 1:
+                    self.logger.warning(
+                        "yp instances of one service yield different nomad task groups; namespace left unset",
+                        extra={"service": name, "groups": sorted(nomad_groups)},
+                    )
+                elif nomad_groups:
+                    namespace = next(iter(nomad_groups))
+
             health = sorted({(i.get("service") or {}).get("health", "unknown") for i in insts})
             description = labels.get("description") or (
                 f"{len(insts)} instance{'s' if len(insts) != 1 else ''} on "
@@ -309,7 +373,7 @@ class YpProvider(BaseTopologyProvider):
                 email=labels.get("email"),
                 slack=labels.get("slack"),
                 category=labels.get("category"),
-                namespace=labels.get("namespace"),
+                namespace=namespace,
                 repository=labels.get("repository"),
                 ip_address=", ".join(addresses) or None,
                 tags=sorted(tags) or None,

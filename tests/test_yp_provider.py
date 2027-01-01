@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
-from uuid import UUID, uuid4
+from uuid import UUID as UUIDType, uuid4
 
 import pytest
 import requests
@@ -146,6 +146,129 @@ def test_ca_certificate_written_to_file_and_disposed(mock_get):
     assert not os.path.exists(verify)
 
 
+# --- Nomad task group -> namespace ----------------------------------------------------
+
+UUID = "0123abcd-4567-89ef-0123-456789abcdef"
+
+
+def _bridge_inst(name, group_and_port, tags=None, labels=None, node="n1", bridge=True, sid=None):
+    """An instance the way the Nomad bridge registers it: service.id is
+    _nomad-task-<alloc>-group-<group>-<service>-<port label>, service.labels carries
+    external-source=nomad."""
+    all_labels = dict(labels or {})
+    if bridge:
+        all_labels["external-source"] = "nomad"
+    return {
+        "node": node, "dc": "home", "address": "10.0.0.1",
+        "service": {
+            "name": name,
+            "id": sid if sid is not None else f"_nomad-task-{UUID}-group-{group_and_port}",
+            "port": 80, "tags": tags or [], "labels": all_labels, "health": "passing",
+        },
+    }
+
+
+def _pull(provider, *instances):
+    with patch("keep.providers.yp_provider.yp_provider.requests.get") as mock_get, \
+            patch.object(provider, "logger") as logger:
+        mock_get.return_value = _response(200, {"instances": list(instances)})
+        topology, _ = provider.pull_topology()
+    return {s.service: s for s in topology}, logger
+
+
+@pytest.mark.parametrize(
+    "name, suffix, expected",
+    [
+        ("keep-api", "keep-keep-api-api", "keep"),
+        ("ergo-api", "ergo-ergo-api-api", "ergo"),
+        ("home-assistant", "home_assistant-home-assistant-home_assistant", "home_assistant"),
+        ("govee2mqtt", "govee2mqtt-govee2mqtt-", "govee2mqtt"),
+    ],
+)
+def test_namespace_parsed_from_bridge_id(provider, name, suffix, expected):
+    by_name, logger = _pull(provider, _bridge_inst(name, suffix))
+    assert by_name[name].namespace == expected
+    logger.warning.assert_not_called()
+
+
+def test_nomad_group_tag_overrides_parse_and_is_stripped(provider):
+    by_name, logger = _pull(
+        provider,
+        _bridge_inst("keep-api", "keep-keep-api-api", tags=["metrics", "nomad_group=x"]),
+    )
+    assert by_name["keep-api"].namespace == "x"
+    assert by_name["keep-api"].tags == ["metrics"]
+    logger.warning.assert_not_called()
+
+
+def test_nomad_group_tag_works_without_bridge_label(provider):
+    by_name, _ = _pull(
+        provider, _bridge_inst("hand", "", tags=["nomad_group=x"], bridge=False, sid="hand")
+    )
+    assert by_name["hand"].namespace == "x"
+    assert by_name["hand"].tags is None
+
+
+def test_non_bridge_instance_has_no_namespace_and_no_warning(provider):
+    by_name, logger = _pull(provider, _bridge_inst("keep-api", "", bridge=False, sid="keep-api"))
+    assert by_name["keep-api"].namespace is None
+    logger.warning.assert_not_called()
+
+
+def test_unparsable_bridge_id_warns_and_leaves_namespace_unset(provider):
+    by_name, logger = _pull(provider, _bridge_inst("keep-api", "", sid="_nomad-task-not-an-id"))
+    assert by_name["keep-api"].namespace is None
+    assert logger.warning.call_count == 1
+
+
+def test_bridge_id_without_service_name_warns(provider):
+    by_name, logger = _pull(provider, _bridge_inst("keep-api", "keep-other-api"))
+    assert by_name["keep-api"].namespace is None
+    assert logger.warning.call_count == 1
+
+
+def test_instances_with_different_groups_warn_once_and_leave_namespace_unset(provider):
+    by_name, logger = _pull(
+        provider,
+        _bridge_inst("keep-api", "keep-keep-api-api", node="n1"),
+        _bridge_inst("keep-api", "other-keep-api-api", node="n2"),
+    )
+    assert by_name["keep-api"].namespace is None
+    assert logger.warning.call_count == 1
+
+
+def test_instances_with_same_group_keep_it(provider):
+    by_name, logger = _pull(
+        provider,
+        _bridge_inst("keep-api", "keep-keep-api-api", node="n1"),
+        _bridge_inst("keep-api", "keep-keep-api-api", node="n2"),
+    )
+    assert by_name["keep-api"].namespace == "keep"
+    logger.warning.assert_not_called()
+
+
+def test_partial_parse_uses_parsed_groups_and_warns_for_the_bad_id(provider):
+    by_name, logger = _pull(
+        provider,
+        _bridge_inst("keep-api", "keep-keep-api-api", node="n1"),
+        _bridge_inst("keep-api", "", sid="_nomad-task-bad", node="n2"),
+    )
+    assert by_name["keep-api"].namespace == "keep"
+    assert logger.warning.call_count == 1
+
+
+def test_explicit_namespace_label_wins_over_tag_and_id(provider):
+    by_name, logger = _pull(
+        provider,
+        _bridge_inst(
+            "keep-api", "keep-keep-api-api",
+            tags=["nomad_group=x"], labels={"namespace": "explicit"},
+        ),
+    )
+    assert by_name["keep-api"].namespace == "explicit"
+    assert by_name["keep-api"].tags is None
+    logger.warning.assert_not_called()
+
 # --- correlate_incident ------------------------------------------------------------------
 
 MODULE = "keep.providers.yp_provider.yp_provider"
@@ -189,10 +312,10 @@ class World:
 
     # fakes for the patched functions
     def get_incident_by_id(self, tenant_id, incident_id):
-        return self.incidents.get(UUID(str(incident_id)))
+        return self.incidents.get(UUIDType(str(incident_id)))
 
     def get_incident_alerts_by_incident_id(self, tenant_id, incident_id, **kwargs):
-        alerts = self.alerts.get(UUID(str(incident_id)), [])
+        alerts = self.alerts.get(UUIDType(str(incident_id)), [])
         return alerts, len(alerts)
 
     def open_incidents(self, tenant_id, exclude_id, created_after, rule_fingerprint=None):
