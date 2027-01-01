@@ -211,8 +211,13 @@ def pull_topology_data(
                     )
                     new_session = get_session_sync()
                     # now we want to create the applications
+                    # include_empty_deps: a service with no dependencies of its own
+                    # (a database, a file server) is still a member of its application.
                     topology_data = TopologiesService.get_all_topology_data(
-                        tenant_id, new_session, provider_ids=[provider.id]
+                        tenant_id,
+                        new_session,
+                        provider_ids=[provider.id],
+                        include_empty_deps=True,
                     )
                     for app in applications_to_create:
                         _app = TopologyApplicationDtoIn(
@@ -232,7 +237,7 @@ def pull_topology_data(
                                     None,
                                 )
                                 if not service_id:
-                                    raise ServiceNotFoundException(service.service)
+                                    raise ServiceNotFoundException(service)
                                 _app.services.append(
                                     TopologyServiceDtoIn(id=service_id)
                                 )
@@ -255,9 +260,14 @@ def pull_topology_data(
                                 TopologiesService.create_application_by_tenant_id(
                                     tenant_id, _app, session
                                 )
-                        except InvalidApplicationDataException as e:
+                        except (
+                            InvalidApplicationDataException,
+                            ServiceNotFoundException,
+                        ) as e:
+                            # One bad application must not stop the others from being
+                            # (re)linked; the topology itself is already stored.
                             logger.error(
-                                f"Error creating application {app.name}: {str(e)}",
+                                f"Error creating application {app}: {str(e)}",
                                 extra=extra,
                             )
 

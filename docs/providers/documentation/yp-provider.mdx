@@ -40,6 +40,7 @@ Reading a yp catalog needs no credentials.
 | `dc` | Datacenter to read. Empty = the server's own, `any` = all | `dc1` |
 | `health` | Worst health to include (`passing`, `warning`, `critical`, `any`). Default `any`, so failing services stay on the map | `any` |
 | `depends_on_prefix` | Tag prefix for dependencies. Default `depends_on=` | `depends_on=` |
+| `ignore_tag_prefixes` | Comma separated tag prefixes not copied onto the Keep service (router configuration tags, for instance). Default: none | `traefik.,prometheus.` |
 | `default_environment` | Environment for services whose labels set none | `production` |
 | `ca_certificate` | PEM of the CA that signs the yp servers, for https with a private CA | `-----BEGIN CERTIFICATE-----` |
 
