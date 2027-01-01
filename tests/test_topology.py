@@ -386,14 +386,14 @@ def test_process_topology_reimport_with_application_links(db_session):
         ).all()
     }
     assert set(services) == {"postgres", "nfs"}
-    assert services["postgres"].id != postgres.id  # rebuilt, not the stale row
     deps = db_session.exec(select(TopologyServiceDependency)).all()
     assert [(d.service_id, d.depends_on_service_id, d.protocol) for d in deps] == [
         (services["postgres"].id, services["nfs"].id, "nfs")
     ]
-    # no link left pointing at a deleted service; the application itself survives
-    links = db_session.exec(select(TopologyServiceApplication)).all()
-    assert all(link.service_id in {s.id for s in services.values()} for link in links)
+    # The stale link row is gone (SQLite reuses ids, so check for no rows rather than
+    # for dangling ids); the pull route re-links the services to the application,
+    # which itself survives.
+    assert db_session.exec(select(TopologyServiceApplication)).all() == []
     apps = TopologiesService.get_applications_by_tenant_id(tenant_id, db_session)
     assert [a.name for a in apps] == ["platform"]
 
