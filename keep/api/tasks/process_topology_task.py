@@ -1,13 +1,14 @@
 import copy
 import logging
 
-from sqlalchemy import and_
+from sqlalchemy import or_, select
 
 from keep.api.core.db import get_session_sync
 from keep.api.core.dependencies import get_pusher_client
 from keep.api.models.db.topology import (
     TopologyApplicationDtoIn,
     TopologyService,
+    TopologyServiceApplication,
     TopologyServiceDependency,
     TopologyServiceDtoIn,
     TopologyServiceInDto,
@@ -42,13 +43,28 @@ def process_topology(
             extra=extra,
         )
 
+        # Everything that references this provider's services must go first: the
+        # application links (topologyserviceapplication.service_id has no ON DELETE
+        # CASCADE, so deleting the services with links left behind fails with a
+        # ForeignKeyViolation and the topology is never refreshed again) and the
+        # dependencies in either direction.
+        provider_service_ids = select(TopologyService.id).where(
+            TopologyService.source_provider_id == provider_id,
+            TopologyService.tenant_id == tenant_id,
+        )
+
+        # delete application links (the applications themselves are kept)
+        session.query(TopologyServiceApplication).filter(
+            TopologyServiceApplication.service_id.in_(provider_service_ids)
+        ).delete(synchronize_session=False)
+
         # delete dependencies
         session.query(TopologyServiceDependency).filter(
-            TopologyServiceDependency.service.has(
-                and_(
-                    TopologyService.source_provider_id == provider_id,
-                    TopologyService.tenant_id == tenant_id,
-                )
+            or_(
+                TopologyServiceDependency.service_id.in_(provider_service_ids),
+                TopologyServiceDependency.depends_on_service_id.in_(
+                    provider_service_ids
+                ),
             )
         ).delete(synchronize_session=False)
 
