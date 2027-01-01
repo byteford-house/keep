@@ -75,6 +75,73 @@ yield different groups, a warning is logged and `namespace` stays unset.
 Task group names must be unique cluster-wide: Keep matches alerts on them, so two jobs with a
 group of the same name would share one namespace.
 
+## Actions
+
+### `correlate_incident`
+
+Root-cause correlation for incidents. Rules such as "one incident per Nomad job" open one
+incident per failing service, so a database restart produces an incident for the database and
+one for each service that depends on it. `correlate_incident` merges the symptom incidents
+into the incident of the failing upstream service, using the dependencies of the topology this
+provider pulls. Nothing else in Keep is involved: it uses Keep's own incident merge (the same
+function as `POST /incidents/merge`).
+
+| Argument | Required | Description |
+|---|---|---|
+| `incident_id` | yes | The incident to correlate, usually `{{ incident.id }}` in an incident-triggered workflow |
+| `lookback_minutes` | no, default `15` | Only incidents created within this many minutes are considered as the root cause |
+
+What it does for the incident:
+
+1. Reads the `service` of the incident's alerts and walks the topology's dependencies upstream
+   from them, transitively (cycles are handled).
+2. Looks for other open incidents (status `firing` or `acknowledged`) created within the
+   look-back whose alerts have one of those upstream services.
+3. Picks the most upstream of them: the one with no failing service upstream of its own. If
+   several tie, the oldest wins.
+4. Merges the incident into it and adds the comment `merged into HL root cause: <service>` to
+   the root incident. The merge is recorded as done by `yp-provider`.
+
+Duplicate rule: independently of the topology, an incident whose rule grouping key
+(`rule_fingerprint`) equals that of an open incident created at most 60 seconds before it is
+merged into the older one. The same rule firing twice for one group would otherwise leave two
+incidents. Incidents without a grouping key are never treated as duplicates. The comment on the
+older incident is `merged duplicate incident <id> (same rule grouping key)`. If an upstream
+incident exists, it wins over the duplicate rule.
+
+It does nothing, and does not fail, when there is nothing to merge into: no open upstream
+incident (logged at info), or the incident is already merged, resolved, deleted, unknown or has no
+alerts. Running it again on the same incident is therefore safe. Alerts without a `service` only
+take part in the duplicate rule.
+
+Merging goes one way, from the incident given to an upstream one. If the root incident is
+created after its dependents' incidents, running the action on the root does not pull them in;
+run it again on the dependents (for example on incident update).
+
+The topology has to contain the dependencies and the alerts' `service` has to equal the
+topology service name (the yp service name), or nothing is found.
+
+Example workflow:
+
+```yaml
+workflow:
+  id: correlate-root-cause
+  description: Merge symptom incidents into the incident of the failing upstream service
+  triggers:
+    - type: incident
+      events:
+        - created
+  actions:
+    - name: correlate
+      provider:
+        type: yp
+        config: "{{ providers.yp }}"
+        with:
+          action: correlate_incident
+          incident_id: "{{ incident.id }}"
+          lookback_minutes: 15
+```
+
 ## Limitations
 
 - With `dc: any`, services with the same name in two datacenters are merged into one node.
@@ -82,6 +149,7 @@ group of the same name would share one namespace.
   Prometheus provider for that. The topology only carries the graph.
 - Reading yp needs network access from Keep's API to the yp servers; yp does not authenticate
   readers, so limit who can reach them.
+- `correlate_incident` merges only into an existing incident; it never creates one.
 
 ## Useful Links
 
