@@ -19,15 +19,29 @@ import dataclasses
 import os
 import tempfile
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
 from typing import Optional
+from uuid import UUID
 
 import pydantic
 import requests
+from sqlmodel import Session, col, select
 
+from keep.api.core.db import (
+    DestinationIncidentNotFound,
+    add_audit,
+    engine,
+    get_incident_alerts_by_incident_id,
+    get_incident_by_id,
+    merge_incidents_to_id,
+)
+from keep.api.models.action_type import ActionType
+from keep.api.models.db.incident import Incident, IncidentStatus
 from keep.api.models.db.topology import TopologyServiceInDto
 from keep.contextmanager.contextmanager import ContextManager
 from keep.providers.base.base_provider import BaseTopologyProvider
 from keep.providers.models.provider_config import ProviderConfig, ProviderScope
+from keep.topologies.topologies_service import TopologiesService
 
 # Labels copied as-is onto the Keep service when present.
 PASSTHROUGH_LABELS = (
@@ -40,6 +54,20 @@ PASSTHROUGH_LABELS = (
     "repository",
     "description",
 )
+
+CORRELATE_INCIDENT = "correlate_incident"
+DEFAULT_LOOKBACK_MINUTES = 15
+# Two incidents with the same rule grouping key created this close are one incident.
+DUPLICATE_WINDOW_SECONDS = 60
+# `merged_by` recorded on the merged incident and author of the incident comment.
+MERGED_BY = "yp-provider"
+
+
+def _naive_utc(value: datetime) -> datetime:
+    """Incident.creation_time is stored as naive UTC; compare like with like."""
+    if value.tzinfo is not None:
+        return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value
 
 
 @pydantic.dataclasses.dataclass
@@ -100,7 +128,7 @@ class YpProviderAuthConfig:
 
 
 class YpProvider(BaseTopologyProvider):
-    """Pull service topology from a yp service catalog."""
+    """Pull service topology from a yp service catalog, and correlate incidents with it."""
 
     PROVIDER_DISPLAY_NAME = "yp"
     PROVIDER_CATEGORY = ["Cloud Infrastructure"]
@@ -303,6 +331,279 @@ class YpProvider(BaseTopologyProvider):
                     )
 
         return list(services.values()), dict(applications)
+
+    # --- actions -----------------------------------------------------------------------
+
+    def _notify(
+        self,
+        action: str = CORRELATE_INCIDENT,
+        incident_id: str | UUID | None = None,
+        lookback_minutes: int | str = DEFAULT_LOOKBACK_MINUTES,
+        **kwargs,
+    ) -> dict:
+        """
+        Workflow action. Only `correlate_incident` exists:
+
+            provider:
+              type: yp
+              config: "{{ providers.yp }}"
+              with:
+                action: correlate_incident
+                incident_id: "{{ incident.id }}"
+                lookback_minutes: 15   # optional
+
+        Merges the incident into the open incident of the failing upstream service (see
+        `_correlate_incident`). Safe to call again: an incident that is already merged,
+        resolved or empty is left alone.
+        """
+        if action != CORRELATE_INCIDENT:
+            raise ValueError(
+                f"Unknown yp action {action!r}; supported: {CORRELATE_INCIDENT}"
+            )
+        if not incident_id:
+            raise ValueError("incident_id is required")
+        try:
+            lookback = int(lookback_minutes)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"lookback_minutes must be an integer: {lookback_minutes!r}"
+            )
+        if lookback <= 0:
+            raise ValueError("lookback_minutes must be greater than 0")
+        return self._correlate_incident(incident_id, lookback)
+
+    @staticmethod
+    def _result(incident_id, merged_into=None, root_cause=None, reason="") -> dict:
+        return {
+            "action": CORRELATE_INCIDENT,
+            "incident_id": str(incident_id),
+            "merged": merged_into is not None,
+            "merged_into_incident_id": str(merged_into) if merged_into else None,
+            "root_cause": root_cause,
+            "reason": reason,
+        }
+
+    def _incident_alerts(self, tenant_id: str, incident_id: UUID | str) -> list:
+        alerts, _ = get_incident_alerts_by_incident_id(tenant_id, incident_id)
+        return alerts
+
+    @staticmethod
+    def _services_of(alerts: list) -> set[str]:
+        """The `service` values of the alerts (many alerts carry none)."""
+        services = set()
+        for alert in alerts:
+            service = (alert.event or {}).get("service")
+            if service:
+                services.add(str(service))
+        return services
+
+    def _open_incidents(
+        self,
+        tenant_id: str,
+        exclude_id: UUID,
+        created_after: datetime,
+        rule_fingerprint: Optional[str] = None,
+    ) -> list[Incident]:
+        """Open (firing or acknowledged) incidents created at or after `created_after`,
+        optionally only those with this rule grouping key."""
+        query = select(Incident).where(
+            Incident.tenant_id == tenant_id,
+            Incident.id != exclude_id,
+            col(Incident.status).in_(IncidentStatus.get_active(return_values=True)),
+            Incident.is_candidate == False,
+            Incident.creation_time >= created_after,
+        )
+        if rule_fingerprint:
+            query = query.where(Incident.rule_fingerprint == rule_fingerprint)
+        with Session(engine) as session:
+            return list(session.exec(query).all())
+
+    def _upstream_map(self, tenant_id: str) -> dict[str, set[str]]:
+        """service -> the services it depends on directly, from the tenant's topology.
+
+        include_empty_deps=True matters: a service without dependencies of its own (the
+        database everything else depends on) would be dropped otherwise."""
+        upstream: dict[str, set[str]] = defaultdict(set)
+        with Session(engine) as session:
+            topology = TopologiesService.get_all_topology_data(
+                tenant_id, session, include_empty_deps=True
+            )
+            for service in topology:
+                upstream[service.service].update(
+                    dep.serviceName for dep in service.dependencies
+                )
+        return upstream
+
+    @staticmethod
+    def _upstream_closure(start: set[str], upstream: dict[str, set[str]]) -> set[str]:
+        """Every service reachable from `start` by following dependencies, `start` itself
+        excluded. Iterative with a visited set, so a cycle terminates."""
+        seen: set[str] = set()
+        stack = list(start)
+        while stack:
+            for dep in upstream.get(stack.pop(), ()):
+                if dep not in seen:
+                    seen.add(dep)
+                    stack.append(dep)
+        return seen - start
+
+    def _correlate_incident(
+        self, incident_id: str | UUID, lookback_minutes: int
+    ) -> dict:
+        """Merge the incident into the incident of the failing upstream service; failing
+        that, into an older incident with the same rule grouping key created within
+        DUPLICATE_WINDOW_SECONDS. Anything else is a no-op."""
+        tenant_id = self.context_manager.tenant_id
+        incident = get_incident_by_id(tenant_id, incident_id)
+        if incident is None:
+            self.logger.warning(
+                "correlate_incident: incident not found",
+                extra={"incident_id": str(incident_id)},
+            )
+            return self._result(incident_id, reason="incident not found")
+
+        extra = {"tenant_id": tenant_id, "incident_id": str(incident.id)}
+        if (
+            incident.status not in IncidentStatus.get_active(return_values=True)
+            or incident.merged_into_incident_id
+        ):
+            self.logger.info(
+                "correlate_incident: incident is not open, nothing to do",
+                extra={**extra, "status": incident.status},
+            )
+            return self._result(incident.id, reason=f"incident is {incident.status}")
+
+        own_alerts = self._incident_alerts(tenant_id, incident.id)
+        if not own_alerts:
+            self.logger.info("correlate_incident: incident has no alerts", extra=extra)
+            return self._result(incident.id, reason="incident has no alerts")
+        # Most alerts carry no service (only the duplicate rule applies to those).
+        own_services = self._services_of(own_alerts)
+
+        root = None
+        if own_services:
+            window_start = _naive_utc(datetime.now(timezone.utc)) - timedelta(
+                minutes=lookback_minutes
+            )
+            open_incidents = self._open_incidents(tenant_id, incident.id, window_start)
+            open_services = {
+                i.id: self._services_of(self._incident_alerts(tenant_id, i.id))
+                for i in open_incidents
+            }
+            root = self._find_root_cause(
+                tenant_id, own_services, open_incidents, open_services
+            )
+        if root is not None:
+            destination, service = root
+            if not self._merge(
+                tenant_id,
+                incident,
+                destination,
+                f"merged into HL root cause: {service}",
+            ):
+                return self._result(incident.id, reason="destination incident vanished")
+            self.logger.info(
+                "correlate_incident: merged into root cause incident",
+                extra={**extra, "destination": str(destination.id), "root_cause": service},
+            )
+            return self._result(incident.id, destination.id, service, "upstream incident")
+
+        duplicate = self._find_duplicate(tenant_id, incident)
+        if duplicate is not None:
+            if not self._merge(
+                tenant_id,
+                incident,
+                duplicate,
+                f"merged duplicate incident {incident.id} (same rule grouping key)",
+            ):
+                return self._result(incident.id, reason="destination incident vanished")
+            self.logger.info(
+                "correlate_incident: merged duplicate incident",
+                extra={**extra, "destination": str(duplicate.id)},
+            )
+            return self._result(
+                incident.id, duplicate.id, reason="duplicate rule grouping key"
+            )
+
+        self.logger.info(
+            "correlate_incident: no open upstream incident, nothing to do",
+            extra={**extra, "services": sorted(own_services)},
+        )
+        return self._result(incident.id, reason="no open upstream incident")
+
+    def _find_root_cause(
+        self,
+        tenant_id: str,
+        own_services: set[str],
+        open_incidents: list[Incident],
+        open_services: dict[UUID, set[str]],
+    ) -> Optional[tuple[Incident, str]]:
+        """The open incident of the most upstream failing service, and that service."""
+        upstream = self._upstream_map(tenant_id)
+        reachable = self._upstream_closure(own_services, upstream)
+        candidates = [i for i in open_incidents if open_services[i.id] & reachable]
+        if not candidates:
+            return None
+
+        # Services with an open incident of their own, the current incident's included.
+        failing = set(own_services).union(*open_services.values())
+
+        def has_failing_upstream(candidate: Incident) -> bool:
+            closure = self._upstream_closure(open_services[candidate.id], upstream)
+            return bool(closure & failing)
+
+        # Most upstream = no failing service upstream of it. In a cycle every candidate
+        # has one; then any will do and the oldest wins.
+        roots = [c for c in candidates if not has_failing_upstream(c)] or candidates
+        destination = min(roots, key=lambda c: _naive_utc(c.creation_time))
+        service = sorted(open_services[destination.id] & reachable)[0]
+        return destination, service
+
+    def _find_duplicate(self, tenant_id: str, incident: Incident) -> Optional[Incident]:
+        """The oldest open incident with the same rule grouping key created up to
+        DUPLICATE_WINDOW_SECONDS before this one. Incidents without a key never match."""
+        if not incident.rule_fingerprint:
+            return None
+        created = _naive_utc(incident.creation_time)
+        earliest = created - timedelta(seconds=DUPLICATE_WINDOW_SECONDS)
+        older = [
+            i
+            for i in self._open_incidents(
+                tenant_id, incident.id, earliest, incident.rule_fingerprint
+            )
+            if i.rule_fingerprint == incident.rule_fingerprint
+            and earliest <= _naive_utc(i.creation_time) <= created
+        ]
+        return min(older, key=lambda i: _naive_utc(i.creation_time), default=None)
+
+    def _merge(
+        self, tenant_id: str, source: Incident, destination: Incident, comment: str
+    ) -> bool:
+        """Merge through Keep's own merge_incidents_to_id (what POST /incidents/merge
+        calls) and comment on the destination. False if the destination is gone."""
+        try:
+            merged, failed = merge_incidents_to_id(
+                tenant_id, [source.id], destination.id, MERGED_BY
+            )
+        except DestinationIncidentNotFound:
+            # Deleted between lookup and merge; the next run finds another root.
+            self.logger.warning(
+                "correlate_incident: destination incident vanished",
+                extra={"incident_id": str(source.id), "destination": str(destination.id)},
+            )
+            return False
+        if failed or source.id not in merged:
+            raise RuntimeError(
+                f"Could not merge incident {source.id} into {destination.id}"
+            )
+        add_audit(
+            tenant_id,
+            str(destination.id),
+            MERGED_BY,
+            ActionType.INCIDENT_COMMENT,
+            comment,
+        )
+        return True
 
 
 if __name__ == "__main__":

@@ -1,10 +1,17 @@
 """Tests for the yp topology provider."""
 
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+from uuid import UUID, uuid4
 
 import pytest
 import requests
 
+from keep.api.core.db import DestinationIncidentNotFound
+from keep.api.core.dependencies import SINGLE_TENANT_UUID
+from keep.api.models.action_type import ActionType
+from keep.api.models.db.incident import Incident
 from keep.contextmanager.contextmanager import ContextManager
 from keep.providers.models.provider_config import ProviderConfig
 from keep.providers.yp_provider.yp_provider import YpProvider
@@ -137,3 +144,402 @@ def test_ca_certificate_written_to_file_and_disposed(mock_get):
     p.dispose()
     import os
     assert not os.path.exists(verify)
+
+
+# --- correlate_incident ------------------------------------------------------------------
+
+MODULE = "keep.providers.yp_provider.yp_provider"
+TENANT = "test-tenant"
+ROOT_CAUSE_COMMENT = "merged into HL root cause: {}"
+
+
+class World:
+    """In-memory stand-in for the DB functions the action calls."""
+
+    def __init__(self):
+        self.incidents = {}
+        self.alerts = {}
+        self.edges = {}
+        self.now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+    def incident(
+        self,
+        *services,
+        age=timedelta(minutes=1),
+        status="firing",
+        rule_fingerprint="",
+        alerts=None,
+    ):
+        """Add an incident created `age` ago whose alerts carry `services`."""
+        inc = SimpleNamespace(
+            id=uuid4(),
+            status=status,
+            creation_time=self.now - age,
+            rule_fingerprint=rule_fingerprint,
+            merged_into_incident_id=None,
+            is_candidate=False,
+        )
+        self.incidents[inc.id] = inc
+        self.alerts[inc.id] = (
+            alerts
+            if alerts is not None
+            else [SimpleNamespace(event={"service": s}) for s in services]
+        )
+        return inc
+
+    # fakes for the patched functions
+    def get_incident_by_id(self, tenant_id, incident_id):
+        return self.incidents.get(UUID(str(incident_id)))
+
+    def get_incident_alerts_by_incident_id(self, tenant_id, incident_id, **kwargs):
+        alerts = self.alerts.get(UUID(str(incident_id)), [])
+        return alerts, len(alerts)
+
+    def open_incidents(self, tenant_id, exclude_id, created_after, rule_fingerprint=None):
+        return [
+            i
+            for i in self.incidents.values()
+            if i.id != exclude_id
+            and i.status in ("firing", "acknowledged")
+            and i.creation_time >= created_after
+            and (not rule_fingerprint or i.rule_fingerprint == rule_fingerprint)
+        ]
+
+    def topology(self, tenant_id, session, **kwargs):
+        services = set(self.edges) | {d for deps in self.edges.values() for d in deps}
+        return [
+            SimpleNamespace(
+                service=s,
+                dependencies=[SimpleNamespace(serviceName=d) for d in self.edges.get(s, [])],
+            )
+            for s in sorted(services)
+        ]
+
+    def merge(self, tenant_id, source_ids, destination_id, merged_by=None):
+        for sid in source_ids:
+            self.incidents[sid].status = "merged"
+            self.incidents[sid].merged_into_incident_id = destination_id
+            self.alerts[destination_id] += self.alerts.pop(sid)
+        return list(source_ids), []
+
+
+@pytest.fixture
+def world(provider):
+    w = World()
+    with patch(f"{MODULE}.Session"), patch(f"{MODULE}.engine"), patch(
+        f"{MODULE}.get_incident_by_id", side_effect=w.get_incident_by_id
+    ), patch(
+        f"{MODULE}.get_incident_alerts_by_incident_id",
+        side_effect=w.get_incident_alerts_by_incident_id,
+    ), patch.object(
+        YpProvider, "_open_incidents", side_effect=w.open_incidents
+    ), patch(
+        f"{MODULE}.TopologiesService.get_all_topology_data", side_effect=w.topology
+    ) as topology, patch(
+        f"{MODULE}.merge_incidents_to_id", side_effect=w.merge
+    ) as merge, patch(
+        f"{MODULE}.add_audit"
+    ) as audit:
+        w.provider, w.topology_mock, w.merge_mock, w.audit_mock = (
+            provider,
+            topology,
+            merge,
+            audit,
+        )
+        w.correlate = lambda inc, **kw: provider._notify(
+            action="correlate_incident", incident_id=str(inc.id), **kw
+        )
+        yield w
+
+
+def assert_merged(world, source, destination, service):
+    world.merge_mock.assert_any_call(TENANT, [source.id], destination.id, "yp-provider")
+    world.audit_mock.assert_any_call(
+        TENANT,
+        str(destination.id),
+        "yp-provider",
+        ActionType.INCIDENT_COMMENT,
+        ROOT_CAUSE_COMMENT.format(service),
+    )
+
+
+def test_root_with_two_dependents_leaves_one_open_incident(world):
+    world.edges = {"authentik": ["postgres"], "keep-api": ["postgres"], "postgres": []}
+    root = world.incident("postgres", age=timedelta(minutes=5))
+    a = world.incident("authentik", age=timedelta(minutes=2))
+    b = world.incident("keep-api", age=timedelta(minutes=1))
+
+    ra, rb, rr = world.correlate(a), world.correlate(b), world.correlate(root)
+
+    assert_merged(world, a, root, "postgres")
+    assert_merged(world, b, root, "postgres")
+    assert world.merge_mock.call_count == 2
+    assert world.audit_mock.call_count == 2
+    assert ra["merged"] and ra["merged_into_incident_id"] == str(root.id)
+    assert rb["merged"] and rb["root_cause"] == "postgres"
+    assert not rr["merged"]  # the root is left alone
+    assert [i.id for i in world.incidents.values() if i.status == "firing"] == [root.id]
+    # postgres has no dependencies of its own: it is only visible with include_empty_deps
+    assert world.topology_mock.call_args.kwargs["include_empty_deps"] is True
+
+
+def test_dependent_merges_into_most_upstream_incident(world):
+    world.edges = {"keep-ui": ["keep-api"], "keep-api": ["postgres"], "postgres": []}
+    mid = world.incident("keep-api", age=timedelta(minutes=5))
+    root = world.incident("postgres", age=timedelta(minutes=1))  # newer, but upstream
+    ui = world.incident("keep-ui")
+
+    world.correlate(ui)
+
+    assert_merged(world, ui, root, "postgres")
+    assert world.merge_mock.call_count == 1
+    assert mid.status == "firing"
+
+
+def test_same_depth_candidates_tie_break_on_oldest(world):
+    world.edges = {"app": ["db1", "db2"], "db1": [], "db2": []}
+    world.incident("db1", age=timedelta(minutes=2))
+    older = world.incident("db2", age=timedelta(minutes=6))
+    app = world.incident("app")
+
+    world.correlate(app)
+
+    assert_merged(world, app, older, "db2")
+
+
+def test_two_independent_roots_stay_two_incidents(world):
+    world.edges = {"authentik": ["postgres"], "immich": ["redis"], "postgres": [], "redis": []}
+    pg = world.incident("postgres")
+    redis = world.incident("redis")
+
+    world.correlate(pg)
+    world.correlate(redis)
+
+    world.merge_mock.assert_not_called()
+    world.audit_mock.assert_not_called()
+    assert pg.status == redis.status == "firing"
+
+    # and a dependent of one goes to that one only
+    imm = world.incident("immich")
+    world.correlate(imm)
+    assert_merged(world, imm, redis, "redis")
+    assert world.merge_mock.call_count == 1
+
+
+def test_dependent_alone_is_untouched(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    alone = world.incident("authentik")
+    unrelated = world.incident("immich")
+
+    result = world.correlate(alone)
+
+    world.merge_mock.assert_not_called()
+    world.audit_mock.assert_not_called()
+    assert result["merged"] is False
+    assert alone.status == unrelated.status == "firing"
+
+
+def test_cycle_terminates_and_merges_into_oldest(world):
+    world.edges = {"a": ["b"], "b": ["a"], "c": ["a"], "loop": ["loop"]}
+    a = world.incident("a", age=timedelta(minutes=10))
+    world.incident("b", age=timedelta(minutes=5))
+    c = world.incident("c")
+    loop = world.incident("loop", age=timedelta(minutes=2))
+
+    result = world.correlate(c)  # must not hang or raise
+
+    assert_merged(world, c, a, "a")
+    assert result["root_cause"] == "a"
+    assert world.correlate(loop)["merged"] is False  # self-loop: nothing upstream
+
+
+def test_services_not_in_topology_are_ignored(world):
+    world.edges = {"postgres": []}
+    world.incident("postgres")
+    other = world.incident("nobody-knows-me")
+
+    assert world.correlate(other)["merged"] is False
+    world.merge_mock.assert_not_called()
+
+
+def test_lookback_defaults_to_15_minutes_and_is_configurable(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    root = world.incident("postgres", age=timedelta(minutes=20))
+    dep = world.incident("authentik")
+
+    assert world.correlate(dep)["merged"] is False
+    assert world.correlate(dep, lookback_minutes=10)["merged"] is False
+
+    assert world.correlate(dep, lookback_minutes="30")["merged"] is True  # string from a workflow
+    assert_merged(world, dep, root, "postgres")
+
+
+def test_acknowledged_root_counts_as_open_but_resolved_does_not(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    world.incident("postgres", status="resolved")
+    a = world.incident("authentik")
+    assert world.correlate(a)["merged"] is False
+
+    acked = world.incident("postgres", status="acknowledged")
+    assert world.correlate(a)["merged"] is True
+    assert_merged(world, a, acked, "postgres")
+
+
+DUP_KEY = "host-shiva"
+
+
+def test_duplicate_rule_key_within_60s_is_merged_into_the_older(world):
+    first = world.incident(age=timedelta(seconds=40), rule_fingerprint=DUP_KEY, alerts=[SimpleNamespace(event={})])
+    second = world.incident(age=timedelta(seconds=5), rule_fingerprint=DUP_KEY, alerts=[SimpleNamespace(event={})])
+
+    result = world.correlate(second)
+
+    world.merge_mock.assert_called_once_with(TENANT, [second.id], first.id, "yp-provider")
+    assert result["merged"] and result["merged_into_incident_id"] == str(first.id)
+    assert world.audit_mock.call_args.args[1] == str(first.id)
+    # the older incident is not pulled into the newer one
+    world.merge_mock.reset_mock()
+    assert world.correlate(first)["merged"] is False
+    world.merge_mock.assert_not_called()
+
+
+def test_duplicate_rule_key_beyond_60s_is_not_merged(world):
+    world.incident(age=timedelta(seconds=100), rule_fingerprint=DUP_KEY, alerts=[SimpleNamespace(event={})])
+    second = world.incident(age=timedelta(seconds=5), rule_fingerprint=DUP_KEY, alerts=[SimpleNamespace(event={})])
+
+    assert world.correlate(second, lookback_minutes=15)["merged"] is False
+    world.merge_mock.assert_not_called()
+
+
+def test_duplicate_rule_needs_a_key_and_the_same_key(world):
+    world.incident(age=timedelta(seconds=20), rule_fingerprint="", alerts=[SimpleNamespace(event={})])
+    world.incident(age=timedelta(seconds=20), rule_fingerprint="other", alerts=[SimpleNamespace(event={})])
+    no_key = world.incident(age=timedelta(seconds=5), rule_fingerprint="", alerts=[SimpleNamespace(event={})])
+    keyed = world.incident(age=timedelta(seconds=5), rule_fingerprint=DUP_KEY, alerts=[SimpleNamespace(event={})])
+
+    assert world.correlate(no_key)["merged"] is False
+    assert world.correlate(keyed)["merged"] is False
+    world.merge_mock.assert_not_called()
+
+
+def test_upstream_incident_wins_over_duplicate(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    root = world.incident("postgres", age=timedelta(minutes=3))
+    world.incident("authentik", age=timedelta(seconds=30), rule_fingerprint=DUP_KEY)
+    second = world.incident("authentik", age=timedelta(seconds=5), rule_fingerprint=DUP_KEY)
+
+    world.correlate(second)
+
+    assert_merged(world, second, root, "postgres")
+
+
+@pytest.mark.parametrize("status", ["merged", "resolved", "deleted"])
+def test_incident_that_is_not_open_is_a_noop(world, status):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    world.incident("postgres")
+    done = world.incident("authentik", status=status)
+
+    result = world.correlate(done)
+
+    assert result["merged"] is False
+    world.merge_mock.assert_not_called()
+    world.audit_mock.assert_not_called()
+
+
+def test_incident_without_alerts_or_unknown_is_a_noop(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    world.incident("postgres")
+    empty = world.incident(alerts=[])
+
+    assert world.correlate(empty)["merged"] is False
+    assert world.correlate(SimpleNamespace(id=uuid4()))["merged"] is False
+    world.merge_mock.assert_not_called()
+
+
+def test_running_twice_merges_once(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    root = world.incident("postgres", age=timedelta(minutes=5))
+    dep = world.incident("authentik")
+
+    first, second = world.correlate(dep), world.correlate(dep)
+
+    assert first["merged"] and not second["merged"]
+    assert world.merge_mock.call_count == 1
+    assert world.audit_mock.call_count == 1
+    assert dep.merged_into_incident_id == root.id
+
+
+def test_failed_merge_raises_and_leaves_no_comment(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    world.incident("postgres", age=timedelta(minutes=5))
+    dep = world.incident("authentik")
+    world.merge_mock.side_effect = lambda t, src, dst, by: ([], list(src))
+
+    with pytest.raises(RuntimeError):
+        world.correlate(dep)
+    world.audit_mock.assert_not_called()
+
+
+def test_vanished_destination_is_a_noop(world):
+    world.edges = {"authentik": ["postgres"], "postgres": []}
+    world.incident("postgres", age=timedelta(minutes=5))
+    dep = world.incident("authentik")
+    world.merge_mock.side_effect = DestinationIncidentNotFound("gone")
+
+    assert world.correlate(dep)["merged"] is False
+    world.audit_mock.assert_not_called()
+
+
+def test_notify_validates_its_arguments(world):
+    with pytest.raises(ValueError):
+        world.provider._notify(action="nope", incident_id="x")
+    with pytest.raises(ValueError):
+        world.provider._notify(action="correlate_incident")
+    for bad in (0, -1, "soon"):
+        with pytest.raises(ValueError):
+            world.provider._notify(
+                action="correlate_incident", incident_id="x", lookback_minutes=bad
+            )
+
+
+def test_open_incidents_query(db_session, provider):
+    """The real query: open, not a candidate, in the window, same tenant, optional key."""
+    now = datetime.utcnow()
+
+    def add(
+        status="firing",
+        age=timedelta(minutes=1),
+        key="",
+        candidate=False,
+        tenant=SINGLE_TENANT_UUID,
+    ):
+        inc = Incident(
+            id=uuid4(),
+            tenant_id=tenant,
+            user_generated_name="t",
+            status=status,
+            creation_time=now - age,
+            rule_fingerprint=key,
+            is_candidate=candidate,
+        )
+        db_session.add(inc)
+        return inc
+
+    me = add()
+    firing = add(key="k")
+    acked = add("acknowledged", key="k")
+    add("resolved")
+    add("merged")
+    add(age=timedelta(minutes=30))
+    add(candidate=True)
+    other = add(key="other")
+    db_session.commit()
+
+    with patch(f"{MODULE}.engine", db_session.get_bind()):
+        window = now - timedelta(minutes=15)
+        got = provider._open_incidents(SINGLE_TENANT_UUID, me.id, window)
+        keyed = provider._open_incidents(SINGLE_TENANT_UUID, me.id, window, "k")
+
+    assert me.id not in {i.id for i in got}
+    assert {i.id for i in got} == {firing.id, acked.id, other.id}
+    assert {i.id for i in keyed} == {firing.id, acked.id}
