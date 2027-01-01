@@ -1,10 +1,13 @@
 import datetime
 import os
+import threading
 import uuid
 from time import sleep
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import desc, text
+from sqlmodel import Session, SQLModel, create_engine
 
 from keep.api.core.db import create_rule as create_rule_db
 from keep.api.core.db import (
@@ -19,6 +22,7 @@ from keep.api.models.alert import AlertDto, AlertSeverity, AlertStatus
 from keep.api.models.db.alert import Alert, Incident
 from keep.api.models.db.incident import IncidentSeverity, IncidentStatus
 from keep.api.models.db.rule import CreateIncidentOn, ResolveOn
+from keep.api.models.db.tenant import Tenant
 from keep.api.utils.enrichment_helpers import convert_db_alerts_to_dto_alerts
 from keep.rulesengine.rulesengine import RulesEngine
 from tests.fixtures.client import client, test_app  # noqa
@@ -2458,3 +2462,140 @@ def test_rule_alerts_threshold_same_fingerprint(db_session, create_alert):
         [last_alert],
     )
     assert last_alert_dto[0].unresolvedCounter == 2
+
+
+@pytest.fixture
+def file_db_engine(tmp_path):
+    """File-backed SQLite engine, so that every thread gets its own connection.
+
+    The shared ``db_session`` fixture uses one in-memory connection
+    (StaticPool), on which threads cannot race the way separate database
+    connections do in a real deployment.
+    """
+    os.environ["SECRET_MANAGER_DIRECTORY"] = str(tmp_path)
+    file_engine = create_engine(
+        f"sqlite:///{tmp_path / 'race.db'}",
+        connect_args={"check_same_thread": False, "timeout": 30},
+    )
+    SQLModel.metadata.create_all(file_engine)
+    with Session(file_engine) as session:
+        session.add(
+            Tenant(
+                id=SINGLE_TENANT_UUID, name="test-tenant", created_by="tests@keephq.dev"
+            )
+        )
+        session.commit()
+    with patch("keep.api.core.db.engine", file_engine), patch(
+        "keep.api.core.alerts.engine", file_engine
+    ):
+        yield file_engine
+    SQLModel.metadata.drop_all(file_engine)
+    file_engine.dispose()
+
+
+@pytest.mark.xfail(strict=True, reason="upstream race, keephq/keep issue pending")
+def test_concurrent_alerts_create_single_rule_incident(file_db_engine):
+    """N alerts of one grouping key, processed concurrently, must share ONE incident.
+
+    RulesEngine._get_or_create_incident does a plain SELECT
+    (get_incident_for_grouping_rule) and, when it finds nothing, an INSERT
+    (create_incident_for_grouping_rule), with no lock in between and no unique
+    constraint on (rule_id, rule_fingerprint). Workers that pass the SELECT
+    before any of them has committed all insert their own incident.
+
+    The barrier below pins the scheduling to that window: every worker waits
+    after its SELECT until all workers have done their SELECT. It does not
+    change what the engine does, it only makes the interleaving deterministic
+    instead of relying on timing luck. If the lookup and the create are ever
+    serialized, the barrier times out, is ignored and the workers run one after
+    the other, so this test then reports XPASS (strict xfail flags it).
+    """
+    n_alerts = 4
+    group = "ifrit"
+
+    create_rule_db(
+        tenant_id=SINGLE_TENANT_UUID,
+        name="test-rule",
+        grouping_criteria=["group"],
+        definition={"sql": "N/A", "params": {}},
+        timeframe=900 * 60,
+        timeunit="seconds",
+        definition_cel='severity == "critical"',
+        created_by="test@keephq.dev",
+        create_on=CreateIncidentOn.ANY.value,
+    )
+    rule = get_rules_db(SINGLE_TENANT_UUID)[0]
+
+    # N distinct alerts (distinct fingerprints), all with the same grouping key
+    alerts = []
+    with Session(file_db_engine) as session:
+        for i in range(n_alerts):
+            alert_dto = AlertDto(
+                id=f"grafana-{i}",
+                source=["grafana"],
+                name=f"restart wave {i}",
+                status=AlertStatus.FIRING,
+                severity=AlertSeverity.CRITICAL,
+                lastReceived=datetime.datetime.utcnow().isoformat(),
+                fingerprint=f"alert-{i}",
+                group=group,
+            )
+            alert = Alert(
+                tenant_id=SINGLE_TENANT_UUID,
+                provider_type="test",
+                provider_id="test",
+                event=alert_dto.dict(),
+                fingerprint=alert_dto.fingerprint,
+            )
+            session.add(alert)
+            session.commit()
+            set_last_alert(SINGLE_TENANT_UUID, alert, session)
+            alert_dto.event_id = alert.id
+            alerts.append(alert_dto)
+
+    import keep.rulesengine.rulesengine as rulesengine_module
+
+    real_lookup = rulesengine_module.get_incident_for_grouping_rule
+    lookup_done = threading.Barrier(n_alerts, timeout=5)
+
+    def lookup_then_wait(*args, **kwargs):
+        result = real_lookup(*args, **kwargs)
+        try:
+            lookup_done.wait()
+        except threading.BrokenBarrierError:
+            pass  # lookup is serialized by a fix: nobody else can get here
+        return result
+
+    errors = []
+
+    def process(alert_dto):
+        try:
+            with Session(file_db_engine) as session:
+                RulesEngine(tenant_id=SINGLE_TENANT_UUID).run_rules(
+                    [alert_dto], session=session
+                )
+        except Exception as exc:  # reported below, the assertion is on the DB
+            errors.append(exc)
+
+    with patch.object(
+        rulesengine_module, "get_incident_for_grouping_rule", lookup_then_wait
+    ):
+        threads = [threading.Thread(target=process, args=(a,)) for a in alerts]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=60)
+
+    with Session(file_db_engine) as session:
+        incidents = (
+            session.query(Incident)
+            .filter(Incident.tenant_id == SINGLE_TENANT_UUID)
+            .filter(Incident.rule_id == rule.id)
+            .filter(Incident.rule_fingerprint == group)
+            .all()
+        )
+    incident_count = len(incidents)
+    assert incident_count == 1, (
+        f"{incident_count} rule incidents for one (rule_id, rule_fingerprint) "
+        f"after {n_alerts} concurrent alerts (thread errors: {errors})"
+    )
